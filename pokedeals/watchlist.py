@@ -40,7 +40,7 @@ SORT_PRICE_SQL = (f"COALESCE({MARKET_PRICE_SQL}, {REVERSE_PRICE_SQL}, {STAMPED_P
                   f"{SHADOWLESS_PRICE_SQL})")
 
 _SELECT = f"""
-SELECT c.id, c.name, c.local_id, c.rarity, c.image, s.name AS set_name, s.official_count,
+SELECT c.id, c.name, c.local_id, c.rarity, c.image, c.set_id, s.name AS set_name, s.official_count, s.release_date,
        {MARKET_PRICE_SQL} AS market_price,
        {REVERSE_PRICE_SQL} AS reverse_price,
        {STAMPED_PRICE_SQL} AS stamped_price,
@@ -141,22 +141,28 @@ def list_watchlist(conn: sqlite3.Connection) -> list[dict]:
 
 
 def add_card(conn: sqlite3.Connection, card_id: str) -> bool:
-    """Idempotent. Returns False if the card id does not exist."""
-    if conn.execute("SELECT 1 FROM cards WHERE id = ?", (card_id,)).fetchone() is None:
-        return False
-    conn.execute("INSERT OR IGNORE INTO watchlist (card_id) VALUES (?)", (card_id,))
-    conn.commit()
-    return True
+    """Add to the first named list. Idempotent. Returns False if the card id does not exist."""
+    from . import watchlists
+    return watchlists.add_item(conn, watchlists.default_list_id(conn), card_id)
 
 
 def remove_card(conn: sqlite3.Connection, card_id: str) -> bool:
-    cur = conn.execute("DELETE FROM watchlist WHERE card_id = ?", (card_id,))
-    conn.commit()
-    return cur.rowcount > 0
+    """Take the card off every list."""
+    from . import watchlists
+    return watchlists.remove_item(conn, None, card_id)
 
 
 def signature(name: str, local_id: str, official_count: int | None) -> Signature:
     return (name_key(name), local_key(local_id), official_count)
+
+
+def row_signature(row) -> Signature | None:
+    """Which card a listing is *about*, or None. A number-only match (the card's name is not in the title) is
+    likely a different card: "Pikachu 4/102" must not count as "Charizard 4/102"."""
+    c = row.match.card
+    if c is None or "name-not-in-title" in row.match.flags:
+        return None
+    return signature(c.name, c.local_id, c.official_count)
 
 
 def watch_signatures(conn: sqlite3.Connection) -> set[Signature]:

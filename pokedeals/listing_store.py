@@ -32,8 +32,8 @@ class Stored:
 def upsert(conn: sqlite3.Connection, listings: list[Listing]) -> int:
     """Add new listings and refresh known ones. Returns how many were new.
 
-    A refreshed listing keeps what a getItem check taught us (the seller's condition), since search results
-    lack it. Ended and dropped rows are left alone.
+    A refreshed listing keeps what a getItem check taught us (the seller's condition and the item details), since
+    search results lack them. Ended and dropped rows are left alone.
     """
     stamp, new = now(), 0
     for l in listings:
@@ -44,7 +44,8 @@ def upsert(conn: sqlite3.Connection, listings: list[Listing]) -> int:
             new += 1
         elif row["state"] == "active":
             old = Listing.from_json(json.loads(row["data"]))
-            keep = l if l.card_condition else Listing.from_json({**l.to_json(), "card_condition": old.card_condition})
+            keep = Listing.from_json({**l.to_json(), "card_condition": l.card_condition or old.card_condition,
+                                      "specifics": l.specifics or old.specifics})
             conn.execute("UPDATE listings SET data = ?, last_seen = ? WHERE id = ?",
                          (json.dumps(keep.to_json()), stamp, l.id))
         else:
@@ -65,8 +66,8 @@ def load_active(conn: sqlite3.Connection) -> list[Stored]:
 
 
 def mark_verified(conn: sqlite3.Connection, listing_id: str, card_condition: str | None = None,
-                  price: float | None = None) -> None:
-    """Record a successful getItem check, folding in the condition (and any price change) it showed."""
+                  price: float | None = None, specifics: tuple | list | None = None) -> None:
+    """Record a successful getItem check, folding in the condition, any price change and the item specifics."""
     row = conn.execute("SELECT data FROM listings WHERE id = ?", (listing_id,)).fetchone()
     if row is None:
         return
@@ -75,6 +76,8 @@ def mark_verified(conn: sqlite3.Connection, listing_id: str, card_condition: str
         data["card_condition"] = card_condition
     if price is not None:
         data["price"] = price
+    if specifics is not None:          # an empty list still records that eBay was asked
+        data["specifics"] = [list(x) for x in specifics] or [["_checked", "yes"]]
     conn.execute("UPDATE listings SET data = ?, verified_at = ? WHERE id = ?",
                  (json.dumps(data), now(), listing_id))
     conn.commit()

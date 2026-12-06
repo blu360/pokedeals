@@ -32,7 +32,9 @@ def client(db_path, tmp_path):
 
 def test_index_serves_page(client):
     r = client.get("/")
-    assert r.status_code == 200 and "pokedeals" in r.text
+    assert r.status_code == 200 and "PokeDeals" in r.text and "/static/js/app.js" in r.text
+    assert client.get("/static/js/app.js").status_code == 200
+    assert client.get("/static/css/app.css").headers["cache-control"] == "no-cache"
 
 
 def test_status(client):

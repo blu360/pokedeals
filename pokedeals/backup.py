@@ -22,11 +22,17 @@ def backup_dir(db_path: Path) -> Path:
     return db_path.parent / "backups"
 
 
+# user tables copied whole, in an order that keeps their references intact on restore
+TABLES = ("watchlists", "watchlist_items", "presets", "inventory", "sales", "saved_opportunities", "dismissed")
+
+
 def snapshot(conn: sqlite3.Connection) -> dict:
     settings = {k: v for k, v in conn.execute("SELECT key, value FROM app_settings")
                 if not k.startswith(TRANSIENT)}
     watchlist = [{"card_id": r[0], "added_at": r[1]} for r in conn.execute("SELECT card_id, added_at FROM watchlist")]
-    return {"version": 1, "made_at": datetime.now(timezone.utc).isoformat(), "settings": settings, "watchlist": watchlist}
+    tables = {t: [dict(r) for r in conn.execute(f"SELECT * FROM {t}")] for t in TABLES}
+    return {"version": 2, "made_at": datetime.now(timezone.utc).isoformat(), "settings": settings,
+            "watchlist": watchlist, "tables": tables}
 
 
 def list_backups(db_path: Path) -> list[dict]:
@@ -65,8 +71,9 @@ def due(db_path: Path, every_hours: float = 24) -> bool:
 
 
 def restore_backup(db_path: Path, path: Path) -> dict[str, int]:
-    """Put a backup's watchlist and settings back. Cards must already be synced (a watched card that no longer
-    exists is skipped). Adds to what is there; it never deletes."""
+    """Put a backup's watchlists, settings, inventory, sales and presets back. Cards must already be synced (a
+    watched card that no longer exists is skipped). Adds to what is there and never deletes: a row whose id is
+    already taken is left as it is."""
     with gzip.open(path, "rt", encoding="utf-8") as f:
         data = json.load(f)
     conn = connect(db_path)
@@ -77,7 +84,26 @@ def restore_backup(db_path: Path, path: Path) -> dict[str, int]:
                          [(w["card_id"], w["added_at"]) for w in watched])
         conn.executemany("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
                          list(data.get("settings", {}).items()))
+        counts = {"watchlist": len(watched), "settings": len(data.get("settings", {}))}
+        for table in TABLES:
+            rows = data.get("tables", {}).get(table) or []
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            added = 0
+            for row in rows:
+                row = {k: v for k, v in row.items() if k in cols}
+                if table == "watchlist_items" and row.get("card_id") not in known:
+                    continue
+                if not row:
+                    continue
+                cur = conn.execute(f"INSERT OR IGNORE INTO {table} ({', '.join(row)}) VALUES "
+                                   f"({', '.join('?' * len(row))})", tuple(row.values()))
+                added += cur.rowcount
+            if rows:
+                counts[table] = added
+        if data.get("tables", {}).get("watchlist_items"):
+            from .watchlists import sync_union
+            sync_union(conn)
         conn.commit()
-        return {"watchlist": len(watched), "settings": len(data.get("settings", {}))}
+        return counts
     finally:
         conn.close()

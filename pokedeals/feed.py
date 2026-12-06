@@ -24,7 +24,8 @@ from typing import Any, Callable
 
 import httpx
 
-from . import backup, notify, updates
+from . import backup, business, history, notify, opportunity, updates
+from . import prefs as prefs_mod
 from . import listing_store as store
 from . import watchlist as wl
 from .condprices import TcgplayerConditions
@@ -81,6 +82,8 @@ class Snapshot:
     first_seen: dict[str, str] = field(default_factory=dict)
     verified_at: dict[str, str | None] = field(default_factory=dict)
     built_at: str | None = None
+    opps: dict[str, dict] = field(default_factory=dict)     # listing id -> opportunity (see opportunity.py)
+    opps_key: str = ""                                       # the preferences those were computed with
 
 
 class Feed:
@@ -99,8 +102,11 @@ class Feed:
             "last_new": 0, "calls_today": 0, "budget": settings.feed_daily_call_budget,
             "budget_reached": False, "error": None, "next_cycle_at": None,
             "fast_interval": settings.feed_fast_interval_seconds, "last_fast_at": None, "fast_new": 0,
-            "prices_checked_at": None,
+            "prices_checked_at": None, "paused": False, "job": None, "backoff_until": None,
+            "last_success_at": None, "last_attempt_at": None,
         }
+        self._paused = False
+        self._backoff_until = 0.0
 
     # ---- lifecycle ----
     def start(self) -> None:
@@ -116,8 +122,30 @@ class Feed:
         self.status["running"] = False
 
     def poll_now(self) -> None:
-        """Ask for a cycle right away (the Refresh button)."""
+        """Ask for a cycle right away (the Refresh button). Runs once even while paused."""
+        self._manual = True
         self._wake.set()
+
+    def pause(self) -> None:
+        """Stop calling eBay until resumed (prices, backups and the stored listings keep working)."""
+        self._paused = True
+        self.status["paused"] = True
+
+    def resume(self) -> None:
+        self._paused = False
+        self.status["paused"] = False
+        self._wake.set()
+
+    def _backing_off(self) -> bool:
+        if time.time() < self._backoff_until:
+            return True
+        self.status["backoff_until"] = None
+        return False
+
+    def _rate_limited(self, minutes: int = 15) -> None:
+        """eBay said slow down (HTTP 429): make no eBay calls for a while."""
+        self._backoff_until = time.time() + minutes * 60
+        self.status["backoff_until"] = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()
 
     def _loop(self) -> None:
         try:
@@ -139,8 +167,15 @@ class Feed:
                 if now >= next_prices:
                     next_prices = time.time() + self.s.feed_price_check_minutes * 60
                     self.refresh_prices_if_stale()
+                manual = self._wake.is_set() and getattr(self, "_manual", False)
+                if (self._paused and not manual) or (self._backing_off() and not manual):
+                    self._wake.clear()
+                    self.status["job"] = "paused" if self._paused else "waiting: eBay asked us to slow down"
+                    self._wake.wait(timeout=5)
+                    continue
                 if self._wake.is_set() or now >= next_full:
                     self._wake.clear()
+                    self._manual = False
                     self.poll_once()                # the full cycle: broad queries, watchlist, sets, pruning
                     next_full = time.time() + self.s.feed_interval_seconds
                     next_fast = time.time() + fast if fast > 0 else float("inf")
@@ -181,6 +216,17 @@ class Feed:
     def run_chores(self) -> None:
         """Housekeeping that is cheap to ask about hourly: a daily backup of your data, a daily look for updates."""
         s = self.s
+        try:
+            c = connect(s.db_path)
+            try:
+                business.snapshot_inventory(c, s)       # today's inventory value, for the value-over-time chart
+                history.snapshot_asks(c, self.snapshot().rows, s.condition_factor)   # today's eBay asking prices
+                if c.execute("SELECT 1 FROM price_history LIMIT 1").fetchone() is None:
+                    history.snapshot_prices(c, self._price_day(c))
+            finally:
+                c.close()
+        except Exception:                           # noqa: BLE001
+            log.exception("daily snapshots failed")
         try:
             if s.backup_enabled and backup.due(s.db_path):
                 path = backup.make_backup(s.db_path, s.backup_keep)
@@ -224,16 +270,30 @@ class Feed:
             latest = latest_feed_stamp()
             if latest is None or (stored is not None and latest <= stored):
                 return False
+            self.status["job"] = "updating TCGplayer prices"
+            scan_id = history.scan_started(conn, "prices")
             run_price_refresh(conn)
             set_setting(conn, "prices_feed_stamp", latest.isoformat())
+            history.snapshot_prices(conn, latest.date().isoformat())
+            history.scan_finished(conn, scan_id)
             self._publish(conn, self._evaluate(conn, fetch=False))        # values change with the prices
             return True
         except Exception as e:                      # noqa: BLE001 - old prices beat a dead feed thread
             log.exception("price refresh failed")
             self.status["error"] = f"price refresh failed: {e}"
+            try:
+                history.scan_finished(conn, history.scan_started(conn, "prices"), ok=False, error=str(e))
+            except Exception:                       # noqa: BLE001
+                pass
             return False
         finally:
+            self.status["job"] = None
             conn.close()
+
+    @staticmethod
+    def _price_day(conn) -> str:
+        stamp = parse_stamp(get_setting(conn, "prices_feed_stamp"))
+        return (stamp or datetime.now(timezone.utc)).date().isoformat()
 
     # ---- reading ----
     def browse_cutoff(self) -> str:
@@ -267,7 +327,44 @@ class Feed:
         return {**self.status, "calls_by_task": by_task,
                 "tracked": len(snap.rows),
                 "deals": sum(r.verdict.is_deal for r in snap.rows),
+                "opportunities": sum(o["tier"] in history.GOOD_TIERS for o in snap.opps.values()),
                 "built_at": snap.built_at}
+
+    # ---- opportunities ----
+    def _opp_context(self, conn) -> tuple[dict, Any, str | None, str]:
+        p = prefs_mod.load(conn)
+        prof = prefs_mod.profile(conn, p["fee_profile"])
+        stamp = get_setting(conn, "prices_feed_stamp")
+        key = json.dumps([p["tiers"], p["fair_roi_floor"], p["scenario_spread"], p["stale_price_days"],
+                          prof.to_dict(), stamp], sort_keys=True, default=str)
+        return p, prof, stamp, key
+
+    def _compute_opps(self, rows: list[ScanRow], first_seen: dict, ctx) -> dict[str, dict]:
+        p, prof, stamp, _ = ctx
+        out = {}
+        for r in rows:
+            if r.verdict.deal is None:
+                continue
+            o = opportunity.evaluate(r, self.s, prof, p, first_seen=first_seen.get(r.listing.id), prices_updated=stamp)
+            if o is not None:
+                out[r.listing.id] = o
+        return out
+
+    def opportunities(self) -> tuple[Snapshot, dict[str, dict]]:
+        """The snapshot and its opportunities, recomputed when the preferences or fee profile changed."""
+        snap = self.snapshot()
+        conn = connect(self.s.db_path)
+        try:
+            ctx = self._opp_context(conn)
+        finally:
+            conn.close()
+        if ctx[3] != snap.opps_key:
+            opps = self._compute_opps(snap.rows, snap.first_seen, ctx)
+            with self._lock:
+                if self._snap is snap:
+                    snap.opps, snap.opps_key = opps, ctx[3]
+            return snap, opps
+        return snap, snap.opps
 
     # ---- one cycle ----
     def _queries(self, conn) -> list[str]:
@@ -314,17 +411,23 @@ class Feed:
     def poll_once(self) -> dict[str, Any]:
         """Search, store, value, verify, prune. Safe to call from tests (no thread needed)."""
         started = time.time()
-        self.status["cycling"] = True
+        self.status.update(cycling=True, job="full scan: searching eBay",
+                           last_attempt_at=datetime.now(timezone.utc).isoformat())
         conn = connect(self.s.db_path)
-        summary: dict[str, Any] = {"new": 0, "verified": 0, "gone": 0, "errors": 0}
+        summary: dict[str, Any] = {"new": 0, "verified": 0, "gone": 0, "errors": 0, "fetched": 0}
+        scan_id = history.scan_started(conn, "full")
+        calls_before = getattr(self.source, "calls", 0)
+        ok, error = True, None
         try:
             self.status["calls_today"] = self._used(conn, "search") + self._used(conn, "verify")
             self.status["budget_reached"] = self._used(conn, "search") >= self._search_budget()
             if not self.status["budget_reached"]:
                 self._ingest(conn, summary)
+            self.status["job"] = "full scan: valuing listings"
             rows = self._evaluate(conn, fetch=True)
 
             if hasattr(self.source, "get_item"):
+                self.status["job"] = "full scan: checking likely opportunities with eBay"
                 if self._verify(conn, rows, summary, limit=self.s.feed_verify_per_cycle):
                     rows = self._evaluate(conn, fetch=False)
 
@@ -334,13 +437,25 @@ class Feed:
             if any(pruned[k] for k in ("ended", "dropped")):
                 rows = self._evaluate(conn, fetch=False)
             summary["pruned"] = pruned
-            self._publish(conn, rows)
-            self.status.update(last_new=summary["new"], cycles=self.status["cycles"] + 1,
-                               last_cycle_at=datetime.now(timezone.utc).isoformat(),
+            found = self._publish(conn, rows)
+            ok = not summary["errors"]
+            error = None if ok else self.status.get("error")
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self.status.update(last_new=summary["new"], cycles=self.status["cycles"] + 1, last_cycle_at=now_iso,
                                last_cycle_seconds=round(time.time() - started, 1))
+            if ok or summary["new"]:
+                self.status["last_success_at"] = now_iso
+            history.scan_finished(conn, scan_id, ok=ok, error=error,
+                                  calls=getattr(self.source, "calls", 0) - calls_before, fetched=summary["fetched"],
+                                  new=summary["new"], duplicates=max(0, summary["fetched"] - summary["new"]),
+                                  opportunities=found["new_opportunities"], low_confidence=found["low_confidence"])
             return summary
+        except Exception as e:
+            history.scan_finished(conn, scan_id, ok=False, error=f"{type(e).__name__}: {e}",
+                                  calls=getattr(self.source, "calls", 0) - calls_before)
+            raise
         finally:
-            self.status["cycling"] = False
+            self.status.update(cycling=False, job=None)
             conn.close()
 
     def fast_once(self) -> int:
@@ -354,8 +469,11 @@ class Feed:
             if self._used(conn, "search") >= self._search_budget():
                 self.status["budget_reached"] = True
                 return 0
+            self.status.update(job="checking the newest eBay listings",
+                               last_attempt_at=datetime.now(timezone.utc).isoformat())
             before = getattr(self.source, "calls", 0)
             known = store.known_ids(conn)
+            scan_id = history.scan_started(conn, "fast")
             try:
                 if hasattr(self.source, "search_newest"):
                     result = self.source.search_newest(self.s.feed_fast_query, known.__contains__,
@@ -364,21 +482,33 @@ class Feed:
                     result = self.source.search(self.s.feed_fast_query, max_results=self.s.feed_depth)
             except httpx.HTTPError as e:
                 self.status["error"] = f"eBay search failed: {e}"
+                if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 429:
+                    self._rate_limited()
                 self._spend(conn, before, "search", "fast_search")
+                history.scan_finished(conn, scan_id, ok=False, error=str(e),
+                                      calls=getattr(self.source, "calls", 0) - before)
                 return 0
             fresh = {l.id for l in result.listings if l.id not in known}
             store.upsert(conn, result.listings)
             self._spend(conn, before, "search", "fast_search")
-            self.status.update(last_fast_at=datetime.now(timezone.utc).isoformat(), fast_new=len(fresh), error=None)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self.status.update(last_fast_at=now_iso, fast_new=len(fresh), error=None, last_success_at=now_iso)
+            found = {"new_opportunities": 0, "low_confidence": 0}
             if fresh:
+                self.status["job"] = f"valuing {len(fresh)} new listing(s)"
                 rows = self._evaluate(conn, fetch=True)
                 if hasattr(self.source, "get_item") and self._verify(
                         conn, rows, {"errors": 0, "verified": 0, "gone": 0},
                         limit=self.s.feed_fast_verify, first=fresh):
                     rows = self._evaluate(conn, fetch=False)
-                self._publish(conn, rows)
+                found = self._publish(conn, rows, fresh=fresh)
+            history.scan_finished(conn, scan_id, calls=getattr(self.source, "calls", 0) - before,
+                                  fetched=len(result.listings), new=len(fresh),
+                                  duplicates=len(result.listings) - len(fresh),
+                                  opportunities=found["new_opportunities"], low_confidence=found["low_confidence"])
             return len(fresh)
         finally:
+            self.status["job"] = None
             conn.close()
 
     def _ingest(self, conn, summary: dict) -> None:
@@ -389,14 +519,18 @@ class Feed:
             if spent >= self._search_budget():
                 self.status["budget_reached"] = True
                 break
+            self.status["job"] = f"full scan: searching eBay for \"{query}\""
             try:
                 result = self.source.search(query, max_results=self.s.feed_depth, **kwargs)
             except httpx.HTTPError as e:
                 summary["errors"] += 1
                 self.status["error"] = f"eBay search failed: {e}"
                 if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (401, 403, 429):
+                    if e.response.status_code == 429:
+                        self._rate_limited()
                     break                            # auth trouble or rate limit: stop spending calls this cycle
                 continue
+            summary["fetched"] += len(result.listings)
             summary["new"] += store.upsert(conn, result.listings)
         if not summary["errors"]:
             self.status["error"] = None
@@ -415,18 +549,29 @@ class Feed:
         finally:
             conn.close()
 
-    def _publish(self, conn, rows: list[ScanRow]) -> None:
+    def _publish(self, conn, rows: list[ScanRow], fresh: set[str] | None = None) -> dict:
+        """Make `rows` the current snapshot, value them as opportunities, log new ones and send alerts."""
         pending = self._pending
-        snap = Snapshot(rows=rows,
-                        first_seen={k: v[0] for k, v in pending.items()},
-                        verified_at={k: v[1] for k, v in pending.items()},
-                        built_at=datetime.now(timezone.utc).isoformat())
+        first_seen = {k: v[0] for k, v in pending.items()}
+        ctx = self._opp_context(conn)
+        opps = self._compute_opps(rows, first_seen, ctx)
+        snap = Snapshot(rows=rows, first_seen=first_seen, verified_at={k: v[1] for k, v in pending.items()},
+                        built_at=datetime.now(timezone.utc).isoformat(), opps=opps, opps_key=ctx[3])
         with self._lock:
             self._snap = snap
+        found = {"new_opportunities": 0, "low_confidence": 0}
         try:
-            notify.announce(conn, rows, snap.first_seen, on_result=self._notified)
+            found["new_opportunities"] = history.record_opportunities(
+                conn, [(r, opps.get(r.listing.id)) for r in rows], first_seen)
+            found["low_confidence"] = sum(1 for r in rows if r.verdict.deal is not None and r.verdict.deal.confidence < 0.85
+                                          and (fresh is None or r.listing.id in fresh))
+        except Exception:                           # noqa: BLE001
+            log.exception("opportunity log failed")
+        try:
+            notify.announce(conn, rows, first_seen, opps, on_result=self._notified)
         except Exception:                           # noqa: BLE001 - telling people must never stop the feed
             log.exception("notification failed")
+        return found
 
     def _notified(self, result: dict) -> None:
         problems = {ch: err for ch, err in result.items() if err}
@@ -458,7 +603,8 @@ class Feed:
             # that a wrong guess is costly (a Steal). A few dollars of saving is not worth a call.
             return (r.parsed.condition is None or r.verdict.category == "steal") and saving(r) >= self.s.feed_verify_urgent_savings
 
-        unverified = [r for r in rows if r.verdict.is_deal and checked(r) is None]
+        # deals never checked, or checked before item details were kept (they confirm or contradict the match)
+        unverified = [r for r in rows if r.verdict.is_deal and (checked(r) is None or not r.listing.specifics)]
         urgent = [r for r in unverified if worth_asking_now(r)]
         routine = [r for r in unverified if not worth_asking_now(r)]
         for group in (urgent, routine):
@@ -494,6 +640,8 @@ class Feed:
                 summary["errors"] += 1
                 self.status["error"] = f"eBay item check failed: {e}"
                 if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (401, 403, 429):
+                    if e.response.status_code == 429:
+                        self._rate_limited()
                     break
                 continue
             if info.gone:
@@ -506,7 +654,7 @@ class Feed:
             else:
                 if (info.card_condition and info.card_condition != row.listing.card_condition) or                         (info.price is not None and abs(info.price - row.listing.price) > 0.004):
                     changed = True
-                store.mark_verified(conn, row.listing.id, info.card_condition, info.price)
+                store.mark_verified(conn, row.listing.id, info.card_condition, info.price, list(info.specifics))
                 first_seen = self._pending.get(row.listing.id, (store.now(), None))[0]
                 self._pending[row.listing.id] = (first_seen, store.now())      # so "still for sale?" updates at once
                 summary["verified"] += 1

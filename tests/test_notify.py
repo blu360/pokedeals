@@ -33,6 +33,8 @@ def recording_client(status=200):
 
 def configure(db_path, **channels):
     conn = connect(db_path)
+    from pokedeals import prefs as prefs_mod
+    prefs_mod.save(conn, {"tier_basis": "expected"})
     patch = {ch: {"enabled": True, **extra} for ch, extra in channels.items() if ch != "min"}
     secrets = {"discord": "https://discord.com/api/webhooks/1/abc", "telegram": "123:TOKEN", "ntfy": "my-secret-topic",
                "email": "pw"}
@@ -46,7 +48,7 @@ def configure(db_path, **channels):
 def test_defaults_notify_about_nothing_until_a_channel_is_set_up(db_path):
     conn = connect(db_path)
     cfg = notify.load_config(conn)
-    assert notify.active_channels(cfg) == [] and cfg["min"] == "steal"
+    assert notify.active_channels(cfg) == [] and cfg["min"] == "strong"
 
 
 def test_a_channel_needs_its_secret_before_it_is_active(db_path):
@@ -74,7 +76,7 @@ def test_blank_secrets_keep_what_is_stored_and_clear_removes_it(db_path):
     assert credentials.secret("ntfy_topic") == ""
 
 
-@pytest.mark.parametrize("patch", [{"min": "everything"}, {"email": {"port": 0}}, {"email": {"security": "plain"}},
+@pytest.mark.parametrize("patch", [{"min": "everything"}, {"min": "steal"}, {"email": {"port": 0}}, {"email": {"security": "plain"}},
                                    {"ntfy": {"server": "ftp://x"}}])
 def test_bad_values_are_rejected(db_path, patch):
     with pytest.raises(ValueError):
@@ -168,23 +170,52 @@ def test_old_listings_and_unwanted_categories_stay_quiet(db_path, monkeypatch):
     monkeypatch.setattr(notify.httpx, "post", client.post)
     old = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
     assert announce(db_path, deal_row(db_path), first_seen=old) == 0      # found before enabling: no flood
-    assert announce(db_path, deal_row(db_path, price=330.0, lid="L2")) == 0     # a Deal, but "steals only" is the default
-    configure(db_path, min="deal", discord={})
-    assert announce(db_path, deal_row(db_path, price=330.0, lid="L2")) == 1
+    # $320 leaves ~$21 after eBay fees (7% ROI): a Moderate opportunity, below the default "strong and up"
+    assert announce(db_path, deal_row(db_path, price=320.0, lid="L2")) == 0
+    configure(db_path, min="moderate", discord={})
+    assert announce(db_path, deal_row(db_path, price=320.0, lid="L2")) == 1
     assert len(seen) == 1
 
 
-def test_nothing_happens_when_no_channel_is_on(db_path):
-    assert announce(db_path, deal_row(db_path)) == 0
-    assert connect(db_path).execute("SELECT count(*) FROM notified").fetchone()[0] == 0     # and nothing is marked as told
+def test_the_same_card_is_not_announced_again_within_the_cooldown(db_path, monkeypatch):
+    configure(db_path, discord={})
+    client, seen = recording_client()
+    monkeypatch.setattr(notify.httpx, "post", client.post)
+    assert announce(db_path, deal_row(db_path, lid="A")) == 1
+    assert announce(db_path, deal_row(db_path, lid="B")) == 0            # another listing of the same card, too soon
+    assert announce(db_path, deal_row(db_path, lid="C"), cooldown_minutes=0) == 1
+
+
+def test_a_watchlist_match_is_announced_even_below_the_chosen_tier(db_path, monkeypatch):
+    from pokedeals import watchlists
+    configure(db_path, min="exceptional", discord={})
+    client, seen = recording_client()
+    monkeypatch.setattr(notify.httpx, "post", client.post)
+    conn = connect(db_path)
+    lid = watchlists.create(conn, "Charizards")
+    watchlists.add_item(conn, lid, "base1-4", max_price=300)
+    assert announce(db_path, deal_row(db_path, price=280.0, lid="W1")) == 1
+    assert "watchlist: Charizards" in json.loads(seen[0].content)["content"]
+    watchlists.add_item(conn, lid, "base1-4", max_price=100)              # rules not met: quiet again
+    assert announce(db_path, deal_row(db_path, price=280.0, lid="W2"), cooldown_minutes=0) == 0
+
+
+def test_without_a_channel_the_alert_is_kept_in_the_app_only(db_path):
+    from pokedeals import history
+    assert announce(db_path, deal_row(db_path)) == 1
+    alerts = history.alerts(connect(db_path))
+    assert len(alerts) == 1 and alerts[0]["results"] is None and alerts[0]["title"].startswith("Strong opportunity")
 
 
 def test_several_deals_become_one_message(db_path):
     rows = [deal_row(db_path, price=250.0 + i, lid=f"L{i}") for i in range(7)]
     title, body, link = notify.build_message(rows)
-    assert title == "7 new deals on eBay" and body.count("\n") == 5 and "and 2 more" in body and link is None
-    one = notify.build_message(rows[:1])
-    assert one[0].startswith("Steal: Charizard") and one[2] == "https://www.ebay.com/itm/1"
+    assert title == "7 new opportunities on eBay" and body.count("\n") == 5 and "and 2 more" in body and link is None
+    conn = connect(db_path)
+    opps = notify._opportunities(conn, rows[:1], {})
+    one = notify.build_message(rows[:1], opps)
+    assert one[0].startswith("Strong opportunity: Charizard") and "est. profit $+" in one[0]
+    assert one[2] == "https://www.ebay.com/itm/1"
 
 
 # ---- the page's endpoints ----
@@ -192,9 +223,9 @@ def test_several_deals_become_one_message(db_path):
 def test_endpoints_save_show_and_test(db_path, monkeypatch):
     client = TestClient(create_app(Settings(db_path=db_path), conditions=None))
     assert client.get("/api/notifications").json()["configured"]["discord"] is False
-    v = client.put("/api/notifications", json={"config": {"min": "deal", "discord": {"enabled": True}},
+    v = client.put("/api/notifications", json={"config": {"min": "moderate", "discord": {"enabled": True}},
                                                "secrets": {"discord": "https://discord.com/api/webhooks/1/abc"}}).json()
-    assert v["min"] == "deal" and v["configured"]["discord"] and "abc" not in json.dumps(v)
+    assert v["min"] == "moderate" and v["configured"]["discord"] and "abc" not in json.dumps(v)
     assert client.put("/api/notifications", json={"config": {"min": "nope"}}).status_code == 422
     assert client.post("/api/notifications/test", json={"channel": "telegram"}).status_code == 409
     http, seen = recording_client()

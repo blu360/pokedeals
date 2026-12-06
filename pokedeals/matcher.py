@@ -1,10 +1,14 @@
 """Map a ParsedTitle onto a canonical card (and the right price variant) from the local DB."""
 from __future__ import annotations
 
+import re
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .parser import ParsedTitle
+
+
+_YEAR = re.compile(r"\b(19[89]\d|20[0-3]\d)\b")
 
 
 @dataclass(frozen=True)
@@ -207,6 +211,13 @@ class Matcher:
             return MatchResult(None, reason="title names " + " / ".join(s["name"] for s in hits)
                                             + " but no card with that name is in it")
         best = found[0][1]
+        # A reprint keeps its ORIGINAL number, so a title's number + set size must belong to an original print of
+        # that same card ("Charizard 4/102" exists in Base Set). Otherwise the words only resemble a reprint set
+        # ("Pikachu 004/015 ... McDonald's 30th Anniversary Promos" is a different card altogether).
+        if p.number_key is not None and p.denominator is not None and not any(
+                r["name_key"] == best[0]["name_key"] and r["set_id"] not in reprint_ids for r in rows):
+            return MatchResult(None, reason=f"title names {found[0][0]['name']} but #{p.number_key}/{p.denominator} "
+                                            f"is not an original print of {best[0]['name']}")
         flags = ["reprint-set"]
         confidence = 0.85
         if len(best) > 1:
@@ -217,7 +228,30 @@ class Matcher:
             confidence = 0.55
         return self._finalize(best[0], p, flags, confidence)
 
+    def _release_year(self, set_id: str) -> int | None:
+        if not hasattr(self, "_years"):
+            self._years = {r[0]: int(r[1][:4]) for r in self.conn.execute(
+                "SELECT id, release_date FROM sets WHERE release_date IS NOT NULL AND length(release_date) >= 4")
+                if r[1][:4].isdigit()}
+        return self._years.get(set_id)
+
     def match(self, p: ParsedTitle) -> MatchResult:
+        """Match a title to a card, then distrust the match when a year in the title contradicts the set's release
+        year: "Pikachu 4/15 ... 2026 McDonald's" is not a 2024 McDonald's card even when the numbers fit."""
+        result = self._match(p)
+        card = result.card
+        if card is None:
+            return result
+        released = self._release_year(card.set_id)
+        years = {int(y) for y in _YEAR.findall(p.raw)}
+        # only years after the WOTC era: older cards print copyright years (1995, 96, 98) that sellers repeat
+        years = {y for y in years if 2004 <= y <= 2035}
+        if released and years and all(abs(y - released) > 1 for y in years):
+            return replace(result, confidence=round(min(result.confidence, 0.5), 2),
+                           flags=(*result.flags, "year-conflict"))
+        return result
+
+    def _match(self, p: ParsedTitle) -> MatchResult:
         have_number = p.number_key is not None and p.denominator is not None
         rows = self._candidates(p.number_key, p.denominator) if have_number else []
 

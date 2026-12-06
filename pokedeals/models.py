@@ -24,6 +24,7 @@ class Listing:
     card_condition: str | None = None       # seller-stated Card Condition aspect as NM/LP/MP/HP, when known
     seller_name: str | None = None
     item_country: str | None = None         # ISO country the item ships from (eBay's itemLocation), e.g. "US", "HK"
+    specifics: tuple[tuple[str, str], ...] = ()   # eBay item specifics (Card Number, Set, ...) once the item is checked
 
     @property
     def is_auction_only(self) -> bool:
@@ -70,6 +71,7 @@ class Listing:
         known = {f for f in cls.__dataclass_fields__}
         d = {k: v for k, v in d.items() if k in known}
         d["buying_options"] = tuple(d.get("buying_options") or ("FIXED_PRICE",))
+        d["specifics"] = tuple(tuple(x) for x in d.get("specifics") or ())
         if d.get("end_time"):
             d["end_time"] = datetime.fromisoformat(d["end_time"])
         return cls(**d)

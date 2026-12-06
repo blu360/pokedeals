@@ -21,8 +21,8 @@ from .db import get_setting, set_setting
 CHANNELS = ("email", "discord", "telegram", "ntfy")
 SECRETS = {"email": "smtp_password", "discord": "discord_webhook", "telegram": "telegram_token", "ntfy": "ntfy_topic"}
 DEFAULTS: dict[str, Any] = {
-    "min": "steal",                      # "steal": only steals, "deal": steals and deals
-    "include_uncertain": False,
+    "min": "strong",                     # lowest tier announced: exceptional | strong | moderate
+    "include_uncertain": False,          # also announce "needs review" listings that would reach that tier
     "email": {"enabled": False, "host": "", "port": 587, "security": "starttls", "username": "", "sender": "", "to": ""},
     "discord": {"enabled": False},
     "telegram": {"enabled": False, "chat_id": ""},
@@ -51,6 +51,7 @@ def load_config(conn) -> dict:
             cfg[key].update({k: v for k, v in value.items() if k in cfg[key]})
         elif key in cfg and not isinstance(cfg[key], dict):
             cfg[key] = value
+    cfg["min"] = {"steal": "exceptional", "deal": "strong"}.get(cfg["min"], cfg["min"])    # older settings
     return cfg
 
 
@@ -80,8 +81,8 @@ def save_config(conn, patch: dict, secrets: dict[str, str] | None = None, clear:
     """Merge a partial configuration. Raises ValueError for a bad value. Blank secrets are ignored (keep what is there)."""
     cfg = load_config(conn)
     if "min" in patch:
-        if patch["min"] not in ("steal", "deal"):
-            raise ValueError("min must be 'steal' or 'deal'")
+        if patch["min"] not in ("exceptional", "strong", "moderate"):
+            raise ValueError("min must be 'exceptional', 'strong' or 'moderate'")
         cfg["min"] = patch["min"]
     if "include_uncertain" in patch:
         cfg["include_uncertain"] = bool(patch["include_uncertain"])
@@ -116,32 +117,6 @@ def save_config(conn, patch: dict, secrets: dict[str, str] | None = None, clear:
             credentials.forget_secret(SECRETS[ch])
     set_setting(conn, KEY, json.dumps(cfg))
     return cfg
-
-
-# ---- what gets said ----
-
-def describe(row) -> str:
-    v, d = row.verdict, row.verdict.deal
-    card = d.match.card
-    name = f"{card.name} · {card.set_name} #{card.local_id}" if card else row.listing.title[:70]
-    kind = (v.category or "deal").capitalize()
-    extra = " (price uncertain)" if v.category == "uncertain" else ""
-    return f"{kind}: {name} {d.condition}: ${d.total_cost:.2f} vs worth ${d.fair_value:.2f} ({round(d.discount * 100)}% under){extra}"
-
-
-def build_message(rows: list) -> tuple[str, str, str | None]:
-    """(title, body, link) for one notification covering `rows` (best first)."""
-    title = describe(rows[0]) if len(rows) == 1 else f"{len(rows)} new deals on eBay"
-    lines = [describe(r) for r in rows[:MAX_LISTED]]
-    if len(rows) > MAX_LISTED:
-        lines.append(f"...and {len(rows) - MAX_LISTED} more")
-    link = rows[0].listing.url if len(rows) == 1 else None
-    return title, "\n".join(lines) if len(rows) > 1 else lines[0], link
-
-
-def wanted_categories(cfg: dict) -> set[str]:
-    cats = {"steal"} | ({"deal"} if cfg["min"] == "deal" else set())
-    return cats | ({"uncertain"} if cfg["include_uncertain"] else set())
 
 
 # ---- delivery ----
@@ -205,29 +180,128 @@ def send(cfg: dict, title: str, body: str, link: str | None, channels: list[str]
 
 # ---- the feed's hook ----
 
-def announce(conn, rows: list, first_seen: dict[str, str | None], *, background: bool = True,
-             on_result: Callable[[dict], None] | None = None) -> int:
-    """Notify about deals first seen in the last half hour that nobody was told about yet. Returns how many."""
+TIER_RANK = {"exceptional": 3, "strong": 2, "moderate": 1}
+
+
+def _opportunities(conn, rows: list, first_seen: dict) -> dict:
+    """Opportunities for rows when the caller has none at hand (uses the saved preferences)."""
+    from . import opportunity, prefs as prefs_mod
+    from .config import SETTINGS
+    p = prefs_mod.load(conn)
+    prof = prefs_mod.profile(conn, p["fee_profile"])
+    out = {}
+    for r in rows:
+        o = opportunity.evaluate(r, SETTINGS, prof, p, first_seen=first_seen.get(r.listing.id))
+        if o is not None:
+            out[r.listing.id] = o
+    return out
+
+
+def describe(row, opp: dict | None = None, watch: str | None = None) -> str:
+    """One line about a listing for a notification."""
+    d = row.verdict.deal
+    card = d.match.card
+    name = f"{card.name} · {card.set_name} #{card.local_id}" if card else row.listing.title[:70]
+    if opp is None:
+        return f"{name} {d.condition}: ${d.total_cost:.2f} vs worth ${d.fair_value:.2f}"
+    label = opp["tier_label"] if opp["tier"] != "review" else "Needs review"
+    roi = "" if opp["roi"] is None else f", {opp['roi']:.0f}% ROI"
+    line = (f"{label}: {name} {d.condition}: ${opp['acquisition']['total']:.2f} delivered, resale "
+            f"~${opp['expected_resale']:.2f}, est. profit ${opp['net_profit']:+.2f}{roi}, match {d.confidence:.0%}")
+    return line + (f" [watchlist: {watch}]" if watch else "")
+
+
+def build_message(rows: list, opps: dict | None = None, watches: dict | None = None) -> tuple[str, str, str | None]:
+    """(title, body, link) for one notification covering `rows` (best first)."""
+    opps, watches = opps or {}, watches or {}
+    lines = [describe(r, opps.get(r.listing.id), watches.get(r.listing.id)) for r in rows[:MAX_LISTED]]
+    title = lines[0] if len(rows) == 1 else f"{len(rows)} new opportunities on eBay"
+    if len(rows) > MAX_LISTED:
+        lines.append(f"...and {len(rows) - MAX_LISTED} more")
+    link = rows[0].listing.url if len(rows) == 1 else None
+    return title, "\n".join(lines) if len(rows) > 1 else lines[0], link
+
+
+def _min_rank(cfg: dict) -> int:
+    return TIER_RANK.get({"steal": "exceptional", "deal": "strong"}.get(cfg["min"], cfg["min"]), 2)
+
+
+def announce(conn, rows: list, first_seen: dict[str, str | None], opps: dict | None = None, *,
+             background: bool = True, on_result: Callable[[dict], None] | None = None,
+             cooldown_minutes: int | None = None) -> int:
+    """Alert about opportunities first seen in the last half hour that nobody was told about yet: those at or above
+    the chosen tier, plus watchlist matches that meet their card's rules. Every alert is kept in the in-app alert
+    list; the configured channels (email, Discord, ...) are sent the same message. Returns how many listings."""
+    from . import history, watchlist as wl, watchlists
     cfg = load_config(conn)
-    channels = active_channels(cfg)
-    if not channels:
-        return 0
-    cats = wanted_categories(cfg)
-    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=WINDOW_MINUTES)).isoformat()
+    if opps is None:
+        opps = _opportunities(conn, rows, first_seen)
+    if cooldown_minutes is None:
+        from . import prefs as prefs_mod
+        cooldown_minutes = prefs_mod.load(conn)["notify_cooldown_minutes"]
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(minutes=WINDOW_MINUTES)).isoformat()
     told = {r[0] for r in conn.execute("SELECT id FROM notified")}
-    fresh = [r for r in rows if r.verdict.category in cats and not r.verdict.blocked and r.verdict.deal is not None
-             and r.listing.id not in told and (first_seen.get(r.listing.id) or "") >= cutoff]
-    if not fresh:
+    cooling = {r[0] for r in conn.execute("SELECT card_id FROM notified WHERE card_id IS NOT NULL AND at >= ?",
+                                          ((now - timedelta(minutes=cooldown_minutes)).isoformat(),))}
+    by_sig: dict = {}
+    for item in watchlists.items(conn):
+        if item["rules"]["notify"]:
+            c = item["card"]
+            by_sig.setdefault(wl.signature(c["name"], c["local_id"], c["official_count"]), []).append(item)
+    notify_lists = {l["id"] for l in watchlists.lists(conn) if l["notify"]}
+    min_rank = _min_rank(cfg)
+    chosen, watches = [], {}
+    for r in rows:
+        o = opps.get(r.listing.id)
+        card = r.match.card
+        if (o is None or r.listing.id in told or (first_seen.get(r.listing.id) or "") < cutoff
+                or (card is not None and card.id in cooling)):
+            continue
+        tier = o["would_be"] if o["tier"] == "review" and cfg["include_uncertain"] else o["tier"]
+        good = TIER_RANK.get(tier, 0) >= min_rank and not (o["tier"] == "review" and not cfg["include_uncertain"])
+        hit = None
+        for item in by_sig.get(wl.row_signature(r), []):
+            ok, _ = watchlists.check(item["rules"], o, r.verdict.deal.condition, r.listing.item_country)
+            if ok and item["list_id"] in notify_lists:
+                hit = item["list_name"]
+                break
+        if good or hit:
+            chosen.append(r)
+            if hit:
+                watches[r.listing.id] = hit
+    if not chosen:
         return 0
-    fresh.sort(key=lambda r: -r.verdict.deal.discount)
-    now = datetime.now(timezone.utc).isoformat()
-    conn.executemany("INSERT OR IGNORE INTO notified (id, at) VALUES (?, ?)", [(r.listing.id, now) for r in fresh])
-    conn.execute("DELETE FROM notified WHERE at < ?", ((datetime.now(timezone.utc) - timedelta(days=7)).isoformat(),))
+    chosen.sort(key=lambda r: -opps[r.listing.id]["score"])
+    stamp = now.isoformat()
+    conn.executemany("INSERT OR IGNORE INTO notified (id, at, card_id) VALUES (?, ?, ?)",
+                     [(r.listing.id, stamp, r.match.card.id if r.match.card else None) for r in chosen])
+    conn.execute("DELETE FROM notified WHERE at < ?", ((now - timedelta(days=7)).isoformat(),))
     conn.commit()
-    title, body, link = build_message(fresh)
-    job = lambda: (on_result or (lambda _r: None))(send(cfg, title, body, link, channels))      # noqa: E731
+    title, body, link = build_message(chosen, opps, watches)
+    priority = "high" if watches or any(opps[r.listing.id]["tier"] == "exceptional" for r in chosen) else "normal"
+    channels = active_channels(cfg)
+    alert_id = history.alert_sent(conn, [r.listing.id for r in chosen], title, body, priority,
+                                  {} if channels else None)
+    if not channels:
+        return len(chosen)
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+
+    def job():
+        result = send(cfg, title, body, link, channels)
+        try:
+            from pathlib import Path
+            from .db import connect
+            c2 = connect(Path(db_path))
+            try:
+                history.alert_results(c2, alert_id, result)
+            finally:
+                c2.close()
+        except Exception:                           # noqa: BLE001 - the result note is a nicety
+            pass
+        (on_result or (lambda _r: None))(result)
     if background:
         threading.Thread(target=job, name="pokedeals-notify", daemon=True).start()
     else:
         job()
-    return len(fresh)
+    return len(chosen)

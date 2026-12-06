@@ -59,6 +59,15 @@ class SearchResult:
         return self.total is not None and self.total > len(self.listings)
 
 
+SPECIFIC_KEYS = ("Card Name", "Character", "Set", "Card Number", "Rarity", "Finish", "Language", "Graded", "Features",
+                 "Professional Grader", "Grade")
+
+
+def identifying(aspects: dict) -> tuple[tuple[str, str], ...]:
+    """The item specifics that say which card a listing is (kept with the listing to verify the match)."""
+    return tuple((k, str(aspects[k])[:120]) for k in SPECIFIC_KEYS if aspects.get(k))
+
+
 @dataclass(frozen=True)
 class ItemInfo:
     """What eBay's getItem says about one listing (cheaper and more exact than a search for it)."""
@@ -67,6 +76,7 @@ class ItemInfo:
     english: bool | None = None         # the seller's Language item specific, when given
     sold: int = 0                       # eBay's estimated sold quantity
     price: float | None = None          # current price (can change)
+    specifics: tuple[tuple[str, str], ...] = ()   # the item specifics that identify the card
 
 
 class ListingSource(Protocol):
@@ -195,6 +205,7 @@ class EbaySource:
             english=None if language is None else language.strip().lower() == "english",
             sold=int(avail.get("estimatedSoldQuantity") or 0),
             price=float(price) if price is not None else None,
+            specifics=identifying(aspects),
         )
 
     def get_item_details(self, item_id: str) -> dict | None:

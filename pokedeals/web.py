@@ -1,6 +1,8 @@
 """Local web UI: a JSON API plus one static page. Bind to localhost only -- there is no auth."""
 from __future__ import annotations
 
+import hmac
+import os
 import re
 import statistics
 import time
@@ -9,8 +11,12 @@ from contextlib import asynccontextmanager
 from typing import Iterator, Literal
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from urllib.parse import urlparse
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import catalog
@@ -24,8 +30,11 @@ from .models import Listing
 from . import backup as backups
 from . import notify
 from . import health
+from . import routes
+from .ebay import identifying
 from .feed import Feed, record_calls
 from .firstrun import FirstRun
+from .runtime import Runtime
 from .pipeline import ZIP_KEY, ScanRow, evaluate_listing, make_conditions, make_source, scan_listings
 
 STATIC = Path(__file__).parent / "static"
@@ -130,33 +139,85 @@ def row_to_dict(row: ScanRow, watched: bool = False) -> dict:
 
 _AUTO = object()
 
+LOOPBACK = {"localhost", "127.0.0.1", "::1", "testserver"}
+CSP = ("default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; "
+       "font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+
+
+def _host(value: str) -> str:
+    value = value.strip().lower()
+    if value.startswith("["):                      # [::1]:8765
+        return value[1:value.find("]")]
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+def install_guard(app: FastAPI) -> None:
+    """Protections for a local web app with no login:
+
+    * only requests addressed to this machine (or a host in POKEDEALS_ALLOWED_HOSTS) are answered, which stops
+      DNS-rebinding pages from reaching the API through the browser;
+    * a request that changes something must come from this page, not another site (Origin check);
+    * with POKEDEALS_ACCESS_TOKEN set, every API call needs it (a bearer header or the page's cookie). Exposing the
+      app beyond this machine requires the token: other hosts are refused without one;
+    * security headers, including a content security policy that allows only this app's own scripts."""
+    extra = {_host(h) for h in os.environ.get("POKEDEALS_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    token = os.environ.get("POKEDEALS_ACCESS_TOKEN", "").strip()
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        host = _host(request.headers.get("host", ""))
+        if host not in LOOPBACK and not (host in extra and token):
+            msg = ("This address is not allowed. Set POKEDEALS_ALLOWED_HOSTS and POKEDEALS_ACCESS_TOKEN to use "
+                   "pokedeals from another device." if host in extra or host else "Missing Host header.")
+            return JSONResponse({"detail": msg}, status_code=403)
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("origin")
+            if origin and _host(urlparse(origin).netloc) != host:
+                return JSONResponse({"detail": "Requests from other websites are not allowed."}, status_code=403)
+        if token and request.url.path.startswith("/api/"):
+            given = request.headers.get("authorization", "").removeprefix("Bearer ").strip()                 or request.cookies.get("pd_token", "")
+            if not hmac.compare_digest(given.encode(), token.encode()):
+                return JSONResponse({"detail": "Access token required.", "token_required": True}, status_code=401)
+        response = await call_next(request)
+        if request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"       # revalidate, so an update shows at once
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Content-Security-Policy", CSP)
+        return response
+
 
 def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
                conditions: TcgplayerConditions | None | object = _AUTO, auto_setup: bool = False) -> FastAPI:
     """`conditions`: the TCGplayer per-condition price reader (default: built from settings; None = off).
     `auto_setup`: download the card catalogue in the background on first start (the page shows progress)."""
-    source, mode = make_source(settings, fixture)
     if conditions is _AUTO:
         conditions = make_conditions(settings)
     # the background feed only makes sense against real eBay; sample mode just scores the fixture on request
-    feed = Feed(settings, source, conditions) if mode == "live" and settings.feed_enabled else None
+    rt = Runtime(settings, fixture, conditions, source_factory=lambda s, f: make_source(s, f),
+                 feed_factory=lambda *a: Feed(*a))
 
     first_run = FirstRun(settings)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        start_feed = feed.start if feed is not None else (lambda: None)
+        start_feed = rt.feed.start if rt.feed is not None else (lambda: None)
         if auto_setup and first_run.needed():
             first_run.start(on_ready=start_feed)       # the feed starts once there are cards to match against
         else:
             start_feed()
         yield
-        if feed is not None:
-            feed.stop()
+        if rt.feed is not None:
+            rt.feed.stop()
 
     app = FastAPI(title="pokedeals", docs_url=None, redoc_url=None, lifespan=lifespan)
-    app.state.feed = feed
-    live_conditions = conditions if mode == "live" else None      # sample listings are not worth web requests
+    install_guard(app)
+    app.add_middleware(GZipMiddleware, minimum_size=1000)      # pages of listings compress about 8:1
+    app.state.rt = rt
+    app.state.feed = rt.feed
+    def live_conditions():                 # sample listings are not worth web requests
+        return conditions if rt.mode == "live" else None
 
     def get_matcher() -> Iterator[Matcher]:
         # one connection per request: sqlite3 connections must not cross threads
@@ -173,12 +234,14 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
     def index() -> FileResponse:
         return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})     # always the current page
 
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
     @app.get("/api/health")
     def health_report() -> dict:
         """Everything the Status page shows: eBay usage against the daily limit, sources, backups, updates."""
         conn = connect(settings.db_path)
         try:
-            return health.build(settings, feed, conditions if mode == "live" else None, conn)
+            return health.build(settings, rt.feed, conditions if rt.mode == "live" else None, conn)
         finally:
             conn.close()
 
@@ -232,12 +295,12 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
     def status(m: Matcher = Depends(get_matcher)) -> dict:
         q = m.conn.execute
         return {
-            "mode": mode,
+            "mode": rt.mode,
             # "sandbox" = eBay's test environment (test listings only); None in sample mode
-            "ebay_env": getattr(source, "env", None),
+            "ebay_env": getattr(rt.source, "env", None),
             # the buyer ZIP lets eBay price "calculated" shipping; only live mode uses it
-            "buyer_zip": getattr(source, "buyer_zip", "") if mode == "live" else None,
-            "feed": feed.info() if feed is not None else None,
+            "buyer_zip": getattr(rt.source, "buyer_zip", "") if rt.mode == "live" else None,
+            "feed": rt.feed.info() if rt.feed is not None else None,
             "condition_prices": conditions is not None,
             "db": {
                 "sets": q("SELECT count(*) FROM sets").fetchone()[0],
@@ -258,13 +321,13 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
     @app.put("/api/settings/zip")
     def set_zip(req: ZipRequest, m: Matcher = Depends(get_matcher)) -> dict:
         """Set (or clear) the buyer ZIP used to price eBay's calculated shipping. Saved in the local DB."""
-        if mode != "live":
+        if rt.mode != "live":
             raise HTTPException(409, "The ZIP only applies to live eBay listings (no eBay key is configured).")
         zip_code = req.zip.strip()
         if zip_code and not re.fullmatch(r"\d{5}", zip_code):
             raise HTTPException(422, "Enter a 5-digit US ZIP code, or leave it empty to clear it.")
         set_setting(m.conn, ZIP_KEY, zip_code)
-        source.buyer_zip = zip_code
+        rt.source.buyer_zip = zip_code
         return {"buyer_zip": zip_code}
 
     # ---- card search + watchlist ----
@@ -338,18 +401,18 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
             raise HTTPException(404, f"unknown card id: {card_id}")
 
         query = wl.card_query(card)
-        before = getattr(source, "calls", 0)
+        before = getattr(rt.source, "calls", 0)
         try:
-            result = source.search(query if mode == "live" else "", max_results=max_results)
+            result = rt.source.search(query if rt.mode == "live" else "", max_results=max_results)
         except httpx.HTTPError as e:
             raise HTTPException(502, f"eBay request failed: {e}") from e
         finally:
             _record("card_listings", before)
 
         sig = wl.signature(card["name"], card["local_id"], card["official_count"])
-        rows = [r for r in scan_listings(result.listings, m, settings, conditions=live_conditions)
+        rows = [r for r in scan_listings(result.listings, m, settings, conditions=live_conditions())
                 if row_signature(r) == sig]
-        if feed is not None:                       # what the user looked up also feeds the Deals tab
+        if rt.feed is not None:                       # what the user looked up also feeds the Deals tab
             listing_store.upsert(m.conn, result.listings)
         rows.sort(key=listing_order)
 
@@ -359,7 +422,7 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
         costs = [r.verdict.deal.total_cost for r in rows if r.verdict.deal and not r.verdict.suspicious]
         n_suspicious = sum(r.verdict.suspicious for r in rows)
         return {
-            "mode": mode,
+            "mode": rt.mode,
             "query": query,
             "card": card,
             "fetch": {
@@ -402,7 +465,7 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
 
     def _record(task: str, before: int) -> None:
         """Count eBay requests a person triggered by hand (they share the daily allowance with the feed)."""
-        made = getattr(source, "calls", before) - before
+        made = getattr(rt.source, "calls", before) - before
         if made > 0:
             conn = connect(settings.db_path)
             try:
@@ -417,21 +480,21 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
             if not sigs:
                 return [], [], True
             # live: one targeted search per watched card; sample: the fixture ignores the query
-            queries = wl.watch_queries(m.conn, settings.max_watchlist_queries) if mode == "live" else [""]
+            queries = wl.watch_queries(m.conn, settings.max_watchlist_queries) if rt.mode == "live" else [""]
         else:
-            queries = (q or ["pokemon card"]) if mode == "live" else [""]
+            queries = (q or ["pokemon card"]) if rt.mode == "live" else [""]
 
         listings: list[Listing] = []
         truncated: list[dict] = []     # searches where eBay had more results than we fetched
         try:
             for query in queries:
-                result = source.search(query)
+                result = rt.source.search(query)
                 listings += result.listings
                 if result.truncated:
                     truncated.append({"query": query, "fetched": len(result.listings), "total": result.total})
         except httpx.HTTPError as e:
             raise HTTPException(502, f"eBay request failed: {e}") from e
-        return scan_listings(listings, m, settings, conditions=live_conditions), truncated, False
+        return scan_listings(listings, m, settings, conditions=live_conditions()), truncated, False
 
     @app.get("/api/scan")
     def scan(
@@ -441,7 +504,7 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
     ) -> dict:
         rows, truncated, empty = gather(q, scope, m)
         if empty:
-            return {"mode": mode, "scope": scope, "count": 0, "deals": 0, "empty_watchlist": True, "rows": []}
+            return {"mode": rt.mode, "scope": scope, "count": 0, "deals": 0, "empty_watchlist": True, "rows": []}
         sigs = wl.watch_signatures(m.conn)
         watched = {r.listing.id: row_signature(r) in sigs for r in rows}
         if scope == "watchlist":
@@ -457,7 +520,7 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
 
         rows.sort(key=sort_key)
         return {
-            "mode": mode,
+            "mode": rt.mode,
             "scope": scope,
             "count": len(rows),
             "deals": sum(r.verdict.is_deal for r in rows),
@@ -485,15 +548,15 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
         `blocked` also returns valued listings held back for a non-price reason. `intl` includes sellers outside
         the US (default: US only). `counts` always covers every category so the page can show what is behind
         each filter."""
-        if feed is None:
+        if rt.feed is None:
             rows, _, empty = gather([], scope, m)
             first_seen, verified_at, feed_info = {}, {}, None
         else:
-            snap = feed.snapshot()
-            rows, first_seen, verified_at, feed_info, empty = snap.rows, snap.first_seen, snap.verified_at, feed.info(), False
+            snap = rt.feed.snapshot()
+            rows, first_seen, verified_at, feed_info, empty = snap.rows, snap.first_seen, snap.verified_at, rt.feed.info(), False
         sigs = wl.watch_signatures(m.conn)
         if scope == "watchlist" and (empty or not sigs):
-            return {"mode": mode, "scope": scope, "count": 0, "deals": 0, "suspicious": 0, "rows": [], "counts": {},
+            return {"mode": rt.mode, "scope": scope, "count": 0, "deals": 0, "suspicious": 0, "rows": [], "counts": {},
                     "empty_watchlist": True, "feed": feed_info}
         watched = {r.listing.id: row_signature(r) in sigs for r in rows}
         if scope == "watchlist":
@@ -505,9 +568,9 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
         if not intl:                               # listings from abroad cost more to ship and are slower
             rows = [r for r in rows if (r.listing.item_country or "US").upper() == "US"]
         stale: list[ScanRow] = []
-        if feed is not None and not needle and scope != "watchlist":
+        if rt.feed is not None and not needle and scope != "watchlist":
             # browsing shows only what is fresh: older listings have most likely sold, and stay findable by search
-            rows, stale = feed.split_browsable(rows, first_seen.get)
+            rows, stale = rt.feed.split_browsable(rows, first_seen.get)
 
         counts = {c: 0 for c in ("steal", "deal", "uncertain", "fair", "overpriced", "suspicious", "skipped", "blocked")}
         for r in rows:
@@ -543,32 +606,33 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
             d["first_seen"] = first_seen.get(r.listing.id)
             d["verified_at"] = verified_at.get(r.listing.id)
             return d
-        return {"mode": mode, "scope": scope, "sort": sort, "count": len(rows) + len(stale), "older": older, "matching": total_shown,
+        return {"mode": rt.mode, "scope": scope, "sort": sort, "count": len(rows) + len(stale), "older": older, "matching": total_shown,
                 "deals": counts["steal"] + counts["deal"], "counts": counts, "suspicious": counts["suspicious"],
                 "empty_watchlist": False, "feed": feed_info, "rows": [out(r) for r in shown]}
 
     @app.get("/api/listing")
     def listing_details(id: str = Query(min_length=1, max_length=200)) -> dict:
         """Extra detail for one eBay listing (all photos, seller's condition notes, item specifics)."""
-        if mode != "live" or not hasattr(source, "get_item_details"):
+        if rt.mode != "live" or not hasattr(rt.source, "get_item_details"):
             raise HTTPException(409, "Listing details come from eBay, which is not connected (sample mode).")
         hit = _details_cache.get(id)
         if hit and time.time() - hit[0] < 600:                 # reopening the same listing costs nothing
             return hit[1]
-        before = getattr(source, "calls", 0)
+        before = getattr(rt.source, "calls", 0)
         try:
-            details = source.get_item_details(id)
+            details = rt.source.get_item_details(id)
         except httpx.HTTPError as e:
             raise HTTPException(502, f"eBay request failed: {e}") from e
         finally:
             _record("popup", before)
-        if feed is not None:                                   # what the popup learned is a free item check for the feed
+        if rt.feed is not None:                                   # what the popup learned is a free item check for the feed
             conn = connect(settings.db_path)
             try:
                 if details is None:
                     listing_store.set_state(conn, [id], "ended")
                 else:
-                    listing_store.mark_verified(conn, id, details.get("card_condition"))
+                    listing_store.mark_verified(conn, id, details.get("card_condition"),
+                                                specifics=list(identifying(details.get("aspects") or {})))
             finally:
                 conn.close()
         if details is None:
@@ -578,14 +642,14 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
 
     @app.get("/api/feed")
     def feed_status() -> dict:
-        return {"enabled": feed is not None, **(feed.info() if feed is not None else {})}
+        return {"enabled": rt.feed is not None, **(rt.feed.info() if rt.feed is not None else {})}
 
     @app.post("/api/feed/poll")
     def feed_poll() -> dict:
         """Check eBay again now instead of waiting for the next cycle."""
-        if feed is None:
+        if rt.feed is None:
             raise HTTPException(409, "The live feed is not running (sample mode, or switched off).")
-        feed.poll_now()
+        rt.feed.poll_now()
         return {"queued": True}
 
     @app.get("/api/cards/{card_id}/conditions")
@@ -616,4 +680,5 @@ def create_app(settings: Settings = SETTINGS, fixture: Path | None = None,
         listing = Listing(id="manual", title=body.title, price=body.price, shipping=body.shipping)
         return to_dict(evaluate_listing(listing, m, settings))
 
+    routes.register(app, rt, settings, row_to_dict, gather, first_run)
     return app
